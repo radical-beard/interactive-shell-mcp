@@ -68,7 +68,7 @@ class ScreenBuffer:
                 self.col = 0
                 continue
             if ch == "\n":
-                self.row = min(self.rows - 1, self.row + 1)
+                self._newline()
                 continue
             if ch == "\b":
                 self.col = max(0, self.col - 1)
@@ -81,9 +81,16 @@ class ScreenBuffer:
             self.lines[self.row][self.col] = ch
             if self.col + 1 >= self.cols:
                 self.col = 0
-                self.row = min(self.rows - 1, self.row + 1)
+                self._newline()
             else:
                 self.col += 1
+
+    def _newline(self) -> None:
+        if self.row + 1 >= self.rows:
+            self.lines.pop(0)
+            self.lines.append([" "] * self.cols)
+        else:
+            self.row += 1
 
     def _apply_csi(self, seq: str) -> None:
         final = seq[-1]
@@ -111,10 +118,19 @@ class ScreenBuffer:
             self.row = min(max(0, row), self.rows - 1)
             self.col = min(max(0, col), self.cols - 1)
         elif final == "J":
-            if nums[0] in {0, 2}:
+            mode = nums[0]
+            if mode == 0:
+                for i in range(self.col, self.cols):
+                    self.lines[self.row][i] = " "
+                for row in range(self.row + 1, self.rows):
+                    self.lines[row] = [" "] * self.cols
+            elif mode == 1:
+                for row in range(0, self.row):
+                    self.lines[row] = [" "] * self.cols
+                for i in range(0, self.col + 1):
+                    self.lines[self.row][i] = " "
+            elif mode == 2:
                 self.lines = [[" "] * self.cols for _ in range(self.rows)]
-                self.row = 0
-                self.col = 0
         elif final == "K":
             mode = nums[0]
             if mode in {0, 2}:
@@ -243,11 +259,18 @@ class PtySession:
 
     def _reader_loop(self) -> None:
         while self.alive:
-            ready, _, _ = select.select([self.master_fd], [], [], 0.1)
-            if self.master_fd not in ready:
+            master_fd = self.master_fd
+            if master_fd is None:
+                break
+            try:
+                ready, _, _ = select.select([master_fd], [], [], 0.1)
+            except OSError:
+                self.alive = False
+                break
+            if master_fd not in ready:
                 continue
             try:
-                data = os.read(self.master_fd, 4096)
+                data = os.read(master_fd, 4096)
             except OSError:
                 self.alive = False
                 break
@@ -269,11 +292,31 @@ class PtySession:
 
     def stop(self) -> None:
         self.alive = False
-        if self.pid:
+        pid = self.pid
+        master_fd = self.master_fd
+        self.master_fd = None
+        if pid:
             try:
-                os.kill(self.pid, 15)
+                os.kill(pid, 15)
             except OSError:
                 pass
+        if master_fd is not None:
+            try:
+                os.close(master_fd)
+            except OSError:
+                pass
+        if self._reader_thread is not None and self._reader_thread is not threading.current_thread():
+            self._reader_thread.join(timeout=0.2)
+        if pid:
+            deadline = time.time() + 1.0
+            while time.time() < deadline:
+                try:
+                    waited, _ = os.waitpid(pid, os.WNOHANG)
+                except ChildProcessError:
+                    break
+                if waited == pid:
+                    break
+                time.sleep(0.05)
 
 
 # ── MCP server ─────────────────────────────────────────────────
@@ -305,6 +348,9 @@ def interactive_shell_start(
     sid = session.strip() or str(uuid4())
     rows = max(10, rows)
     cols = max(40, cols)
+    old = sessions.pop(sid, None)
+    if old is not None:
+        old.stop()
     sess = PtySession(["sh", "-lc", command], cwd, rows, cols)
     sess.start()
     # Give the process a moment to render initial output
